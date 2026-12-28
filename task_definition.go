@@ -176,6 +176,11 @@ func (def TaskDefinition) build() (*Task, error) {
 		out.jsonpatch = patch
 	}
 	out.javascript = strings.TrimSpace(def.Modification.Javascript)
+	if out.javascript != "" {
+		if err := validateJavaScript(out.javascript); err != nil {
+			return nil, fmt.Errorf("modification.javascript: %w", err)
+		}
+	}
 	return out, nil
 }
 
@@ -209,7 +214,10 @@ func LoadTaskDefinitionsFromFile(file string) (TaskDefinitionList, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", file, err)
 	}
+	return decodeTaskDefinitions(file, buf)
+}
 
+func decodeTaskDefinitions(file string, buf []byte) (TaskDefinitionList, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(buf))
 	var defs TaskDefinitionList
 	for i := 1; ; i++ {
@@ -275,29 +283,59 @@ func LoadTasks(dir string) (TaskList, error) {
 	return defs.Build()
 }
 
-// DigestTaskDefinitionsFromDir returns a content digest of the YAML files in dir.
-// The digest changes when a file name, length, or body changes.
-func DigestTaskDefinitionsFromDir(dir string) (string, error) {
+type taskFileSnapshot struct {
+	path string
+	rel  string
+	body []byte
+}
+
+func readTaskFileSnapshots(dir string) ([]taskFileSnapshot, string, error) {
 	files, err := listTaskDefinitionFiles(dir)
 	if err != nil {
-		return "", err
+		return nil, "", err
 	}
 
 	hash := sha256.New()
+	snapshots := make([]taskFileSnapshot, 0, len(files))
 	for _, file := range files {
 		buf, err := os.ReadFile(file)
 		if err != nil {
-			return "", fmt.Errorf("read %s: %w", file, err)
+			return nil, "", fmt.Errorf("read %s: %w", file, err)
 		}
 		rel, err := filepath.Rel(dir, file)
 		if err != nil {
 			rel = file
 		}
-		fmt.Fprintf(hash, "%s\n%d\n", filepath.ToSlash(rel), len(buf))
+		rel = filepath.ToSlash(rel)
+		fmt.Fprintf(hash, "%s\n%d\n", rel, len(buf))
 		hash.Write(buf)
 		hash.Write([]byte{'\n'})
+		snapshots = append(snapshots, taskFileSnapshot{
+			path: file,
+			rel:  rel,
+			body: buf,
+		})
 	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
+	return snapshots, hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func buildTasksFromSnapshots(snapshots []taskFileSnapshot) (TaskList, error) {
+	var defs TaskDefinitionList
+	for _, snap := range snapshots {
+		fileDefs, err := decodeTaskDefinitions(snap.path, snap.body)
+		if err != nil {
+			return nil, err
+		}
+		defs = append(defs, fileDefs...)
+	}
+	return defs.Build()
+}
+
+// DigestTaskDefinitionsFromDir returns a content digest of the YAML files in dir.
+// The digest changes when a file name, length, or body changes.
+func DigestTaskDefinitionsFromDir(dir string) (string, error) {
+	_, digest, err := readTaskFileSnapshots(dir)
+	return digest, err
 }
 
 func listTaskDefinitionFiles(dir string) ([]string, error) {
@@ -314,7 +352,17 @@ func listTaskDefinitionFiles(dir string) ([]string, error) {
 		if !strings.HasSuffix(name, ".yaml") && !strings.HasSuffix(name, ".yml") {
 			continue
 		}
-		files = append(files, filepath.Join(dir, name))
+		fullPath := filepath.Join(dir, name)
+		if entry.Type()&os.ModeSymlink != 0 {
+			info, err := os.Stat(fullPath)
+			if err != nil {
+				return nil, fmt.Errorf("stat %s: %w", fullPath, err)
+			}
+			if info.IsDir() {
+				continue
+			}
+		}
+		files = append(files, fullPath)
 	}
 	sort.Strings(files)
 	return files, nil

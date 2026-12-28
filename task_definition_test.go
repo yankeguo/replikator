@@ -295,4 +295,42 @@ target:
 	_, err = bad.Build()
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "target.cluster")
+
+	// Invalid JavaScript syntax is caught at build time.
+	badJS := TaskDefinition{}
+	badJS.Resource = "secrets"
+	badJS.Source.Namespace = "default"
+	badJS.Source.Name = "demo"
+	badJS.Target.Namespace = ".+"
+	badJS.Modification.Javascript = "function("
+	_, err = badJS.Build()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "modification.javascript")
+}
+
+func TestLoadTaskDefinitionsFromDirHandlesSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "..data")
+	require.NoError(t, os.MkdirAll(dataDir, 0o755))
+	targetFile := filepath.Join(dataDir, "task.yaml")
+	require.NoError(t, os.WriteFile(targetFile, []byte(`
+resource: secrets
+source:
+  namespace: default
+  name: demo
+target:
+  namespace: ".+"
+`), 0o644))
+
+	// File symlink (as in Kubernetes ConfigMap volumes) is loaded.
+	require.NoError(t, os.Symlink(targetFile, filepath.Join(dir, "task.yaml")))
+	// Directory symlink ending with .yaml is ignored.
+	subDir := filepath.Join(dir, "real-sub")
+	require.NoError(t, os.MkdirAll(subDir, 0o755))
+	require.NoError(t, os.Symlink(subDir, filepath.Join(dir, "ignored.yaml")))
+
+	tasks, err := LoadTasks(dir)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	require.Equal(t, "demo", tasks[0].srcName)
 }

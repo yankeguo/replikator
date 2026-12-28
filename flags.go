@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/sirupsen/logrus"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -20,6 +21,7 @@ import (
 type Kubeconfig struct {
 	Path      string
 	InCluster bool
+	implicit  bool
 }
 
 // Flags is the parsed command line.
@@ -68,24 +70,28 @@ func parseFlags(args []string, output io.Writer) (Flags, error) {
 	flags.Conf = filepath.Clean(expandedConf)
 
 	if _, hasDefault := flags.Kubeconfigs[DefaultClusterName]; !hasDefault {
+		implicit := explicitCount > 0
 		switch {
 		case os.Getenv("KUBERNETES_SERVICE_HOST") != "":
-			flags.Kubeconfigs[DefaultClusterName] = Kubeconfig{InCluster: true}
+			flags.Kubeconfigs[DefaultClusterName] = Kubeconfig{InCluster: true, implicit: implicit}
 		case strings.TrimSpace(os.Getenv("KUBECONFIG")) != "":
-			flags.Kubeconfigs[DefaultClusterName] = Kubeconfig{Path: filepath.Clean(strings.TrimSpace(os.Getenv("KUBECONFIG")))}
+			flags.Kubeconfigs[DefaultClusterName] = Kubeconfig{
+				Path:     filepath.Clean(strings.TrimSpace(os.Getenv("KUBECONFIG"))),
+				implicit: implicit,
+			}
 		default:
 			home, err := os.UserHomeDir()
 			if err != nil || home == "" {
-				if explicitCount == 0 {
+				if !implicit {
 					return Flags{}, errors.New("kubeconfig is required")
 				}
 				break
 			}
 			defaultPath := filepath.Join(home, ".kube", "config")
-			if explicitCount == 0 {
+			if !implicit {
 				flags.Kubeconfigs[DefaultClusterName] = Kubeconfig{Path: defaultPath}
 			} else if info, statErr := os.Stat(defaultPath); statErr == nil && !info.IsDir() {
-				flags.Kubeconfigs[DefaultClusterName] = Kubeconfig{Path: defaultPath}
+				flags.Kubeconfigs[DefaultClusterName] = Kubeconfig{Path: defaultPath, implicit: true}
 			}
 		}
 	}
@@ -147,22 +153,38 @@ func (flags Flags) CreateKubernetesClients() (map[string]ClusterClient, error) {
 
 	clients := make(map[string]ClusterClient, len(names))
 	for _, name := range names {
-		conf, err := flags.Kubeconfigs[name].restConfig()
+		kc := flags.Kubeconfigs[name]
+		conf, err := kc.restConfig()
 		if err != nil {
+			if kc.implicit {
+				logrus.WithField("cluster", name).WithError(err).Warn("skipping implicit default cluster")
+				continue
+			}
 			return nil, fmt.Errorf("cluster %q: %w", name, err)
 		}
 		client, err := kubernetes.NewForConfig(conf)
 		if err != nil {
+			if kc.implicit {
+				logrus.WithField("cluster", name).WithError(err).Warn("skipping implicit default cluster")
+				continue
+			}
 			return nil, fmt.Errorf("cluster %q kubernetes client: %w", name, err)
 		}
 		dynClient, err := dynamic.NewForConfig(conf)
 		if err != nil {
+			if kc.implicit {
+				logrus.WithField("cluster", name).WithError(err).Warn("skipping implicit default cluster")
+				continue
+			}
 			return nil, fmt.Errorf("cluster %q dynamic client: %w", name, err)
 		}
 		clients[name] = ClusterClient{
 			Client:        client,
 			DynamicClient: dynClient,
 		}
+	}
+	if len(clients) == 0 {
+		return nil, errors.New("no kubeconfig configured")
 	}
 	return clients, nil
 }

@@ -6,6 +6,7 @@ import (
 	"flag"
 	"os"
 	"os/signal"
+	"sort"
 	"strconv"
 	"syscall"
 
@@ -50,10 +51,16 @@ func main() {
 	if err != nil {
 		return
 	}
+	clusterNames := make([]string, 0, len(clients))
+	for name := range clients {
+		clusterNames = append(clusterNames, name)
+	}
+	sort.Strings(clusterNames)
+	log.WithField("clusters", clusterNames).Info("kubernetes clients initialized")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go watchSignals(cancel)
+	go watchSignals(ctx, cancel)
 
 	started = true
 	err = replikator.Run(ctx, flags.Conf, replikator.RunOptions{
@@ -74,16 +81,20 @@ func configureLogging() {
 	log.SetFormatter(&log.TextFormatter{})
 }
 
-func watchSignals(cancel context.CancelFunc) {
+func watchSignals(ctx context.Context, cancel context.CancelFunc) {
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 
-	sig := <-sigCh
-	log.WithField("signal", sig.String()).Warn("shutdown signal received")
-	cancel()
+	select {
+	case <-ctx.Done():
+		return
+	case sig := <-sigCh:
+		log.WithField("signal", sig.String()).Warn("shutdown signal received")
+		cancel()
+	}
 
-	sig = <-sigCh
+	sig := <-sigCh
 	log.WithField("signal", sig.String()).Error("second signal received, exiting")
 	os.Exit(1)
 }

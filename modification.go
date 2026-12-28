@@ -1,6 +1,7 @@
 package replikator
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,9 +9,15 @@ import (
 
 	jsonpatch "github.com/evanphx/json-patch/v5"
 	"github.com/robertkrimen/otto"
+	"github.com/robertkrimen/otto/parser"
 	_ "github.com/robertkrimen/otto/underscore"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
+
+func validateJavaScript(script string) error {
+	_, err := parser.ParseFile(nil, "", script, 0)
+	return err
+}
 
 // ErrScriptTimeout is returned when a modification script exceeds its deadline.
 var ErrScriptTimeout = errors.New("script timeout")
@@ -61,10 +68,11 @@ func EvaluateJavaScriptModification(src string, script string) (out string, err 
 	if err != nil {
 		return "", err
 	}
-	if !json.Valid([]byte(out)) {
-		return "", errors.New("javascript produced invalid JSON")
+	trimmed := bytes.TrimSpace([]byte(out))
+	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
+		return "", errors.New("javascript must produce a JSON object")
 	}
-	return out, nil
+	return string(trimmed), nil
 }
 
 func applyJSONPatch(obj *unstructured.Unstructured, patch jsonpatch.Patch) (*unstructured.Unstructured, error) {
@@ -83,6 +91,9 @@ func applyJSONPatch(obj *unstructured.Unstructured, patch jsonpatch.Patch) (*uns
 	if err := out.UnmarshalJSON(buf); err != nil {
 		return nil, err
 	}
+	if out.Object == nil {
+		return nil, errors.New("jsonpatch produced null object")
+	}
 	return out, nil
 }
 
@@ -98,6 +109,9 @@ func applyJavaScript(obj *unstructured.Unstructured, script string) (*unstructur
 	updated := &unstructured.Unstructured{}
 	if err := updated.UnmarshalJSON([]byte(out)); err != nil {
 		return nil, err
+	}
+	if updated.Object == nil {
+		return nil, errors.New("javascript produced null object")
 	}
 	return updated, nil
 }

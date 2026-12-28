@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metaV1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -37,10 +38,12 @@ func (s *Session) watchLoop(ctx context.Context, q *triggerQueue) {
 				s.log.WithError(err).Error("watch error")
 			}
 		}
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(delay):
+		case <-timer.C:
 		}
 	}
 }
@@ -56,14 +59,24 @@ func (s *Session) watchOnce(ctx context.Context, q *triggerQueue) error {
 	defer cancel()
 
 	resourceWatch, err := s.srcDynClient.Resource(s.task.resource).Namespace(s.task.srcNamespace).Watch(ctx, metaV1.ListOptions{
-		FieldSelector: fields.OneTermEqualSelector("metadata.name", s.task.srcName).String(),
+		FieldSelector:       fields.OneTermEqualSelector("metadata.name", s.task.srcName).String(),
+		AllowWatchBookmarks: true,
 	})
 	if err != nil {
 		return fmt.Errorf("watch source (%s): %w", s.task.srcCluster, err)
 	}
 	defer resourceWatch.Stop()
 
-	namespaceWatch, err := s.dstClient.CoreV1().Namespaces().Watch(ctx, metaV1.ListOptions{})
+	// Seed the namespace watch from a list ResourceVersion so existing namespaces are not
+	// replayed as forced Added events on every startup or reconnect; syncAll below covers them.
+	nsList, err := s.dstClient.CoreV1().Namespaces().List(ctx, metaV1.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("list namespaces (%s): %w", s.task.dstCluster, err)
+	}
+	namespaceWatch, err := s.dstClient.CoreV1().Namespaces().Watch(ctx, metaV1.ListOptions{
+		ResourceVersion:     nsList.ResourceVersion,
+		AllowWatchBookmarks: true,
+	})
 	if err != nil {
 		return fmt.Errorf("watch namespaces (%s): %w", s.task.dstCluster, err)
 	}
@@ -189,6 +202,9 @@ func (s *Session) eventName(event watch.Event) string {
 }
 
 func objectTerminating(obj any) bool {
+	if ns, ok := obj.(*corev1.Namespace); ok && ns.Status.Phase == corev1.NamespaceTerminating {
+		return true
+	}
 	ro, ok := obj.(runtime.Object)
 	if !ok {
 		return false

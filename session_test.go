@@ -492,3 +492,99 @@ func TestCrossClusterWatchDispatchesSameNamedNamespace(t *testing.T) {
 		t.Fatal("watchOnce did not return on cancel")
 	}
 }
+
+func TestReconcileDeleteOnlySkipsSourceFetchAndPrunesStaleVersions(t *testing.T) {
+	session, dyn := testSession(t, testSecret("src-ns", "src", "YQ=="),
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "src-ns"}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "dst-a"}},
+	)
+	session.versions["dst-stale"] = "old-fp"
+	session.versions["dst-deleted"] = "del-fp"
+
+	// Delete-only reconcile clears cached versions without calling the API server.
+	err := session.reconcile(context.Background(), reconcileRequest{
+		deleted: map[string]struct{}{"dst-deleted": {}},
+	})
+	require.NoError(t, err)
+	require.NotContains(t, session.versions, "dst-deleted")
+	require.Empty(t, dyn.Actions())
+
+	// Targeted namespace reconcile skips srcNamespace and non-matching namespaces.
+	err = session.reconcile(context.Background(), reconcileRequest{
+		names:     map[string]struct{}{"src-ns": {}, "dst-a": {}, "other": {}},
+		forceName: map[string]struct{}{"dst-a": {}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, patchCount(dyn))
+	require.Contains(t, session.versions, "dst-a")
+	require.Contains(t, session.versions, "dst-stale")
+
+	// Full reconcile prunes namespaces that no longer exist.
+	err = session.reconcile(context.Background(), reconcileRequest{all: true})
+	require.NoError(t, err)
+	require.Contains(t, session.versions, "dst-a")
+	require.NotContains(t, session.versions, "dst-stale")
+}
+
+func TestSessionValidateClientsAndWatchLoop(t *testing.T) {
+	def := TaskDefinition{}
+	def.Resource = "secrets"
+	def.Source.Namespace = "src-ns"
+	def.Source.Name = "src"
+	def.Target.Namespace = "dst-.*"
+	task, err := def.Build()
+	require.NoError(t, err)
+
+	empty := task.NewSession(TaskOptions{})
+	require.Error(t, empty.reconcile(context.Background(), reconcileRequest{all: true}))
+	require.Error(t, empty.watchOnce(context.Background(), newTriggerQueue()))
+
+	// Terminating phase without DeletionTimestamp is recognized.
+	require.True(t, objectTerminating(&corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "dst-term"},
+		Status:     corev1.NamespaceStatus{Phase: corev1.NamespaceTerminating},
+	}))
+
+	// Resource deletion and bookmark events are handled properly.
+	session, dyn := testSession(t, testSecret("src-ns", "src", "YQ=="))
+	q := newTriggerQueue()
+	deletedObj := &unstructured.Unstructured{}
+	deletedObj.SetName("src")
+	require.NoError(t, session.handleResourceEvent(watch.Event{Type: watch.Bookmark, Object: deletedObj}, q))
+	require.True(t, q.drain().empty())
+	require.NoError(t, session.handleResourceEvent(watch.Event{Type: watch.Deleted, Object: deletedObj}, q))
+	req := q.drain()
+	require.True(t, req.all)
+	require.True(t, req.forceAll)
+
+	// watchOnce seeds namespace watch with ResourceVersion from Namespaces().List.
+	gotRV := make(chan string, 1)
+	nsWatcher := watch.NewRaceFreeFake()
+	resWatcher := watch.NewRaceFreeFake()
+	session.dstClient.(*kubernetesfake.Clientset).PrependReactor("list", "namespaces", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		return true, &corev1.NamespaceList{ListMeta: metav1.ListMeta{ResourceVersion: "42"}}, nil
+	})
+	session.dstClient.(*kubernetesfake.Clientset).PrependWatchReactor("namespaces", func(action clienttesting.Action) (bool, watch.Interface, error) {
+		if wa, ok := action.(clienttesting.WatchAction); ok {
+			gotRV <- wa.GetWatchRestrictions().ResourceVersion
+		}
+		return true, nsWatcher, nil
+	})
+	dyn.PrependWatchReactor("*", func(action clienttesting.Action) (bool, watch.Interface, error) {
+		return true, resWatcher, nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- session.watchOnce(ctx, q)
+	}()
+	select {
+	case rv := <-gotRV:
+		require.Equal(t, "42", rv)
+	case <-time.After(2 * time.Second):
+		t.Fatal("namespace watch was not started")
+	}
+	cancel()
+	require.NoError(t, <-done)
+}

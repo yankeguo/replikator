@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metaV1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -106,6 +107,9 @@ func (s *Session) reconcile(ctx context.Context, req reconcileRequest) error {
 	for namespace := range req.deleted {
 		delete(s.versions, namespace)
 	}
+	if !req.all && len(req.names) == 0 {
+		return nil
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -132,7 +136,22 @@ func (s *Session) reconcile(ctx context.Context, req reconcileRequest) error {
 		return err
 	}
 
-	var errs []error
+	if req.all {
+		active := make(map[string]struct{}, len(namespaces))
+		for _, namespace := range namespaces {
+			active[namespace] = struct{}{}
+		}
+		for namespace := range s.versions {
+			if _, ok := active[namespace]; !ok {
+				delete(s.versions, namespace)
+			}
+		}
+	}
+
+	var (
+		base *unstructured.Unstructured
+		errs []error
+	)
 	for _, namespace := range namespaces {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -142,7 +161,13 @@ func (s *Session) reconcile(ctx context.Context, req reconcileRequest) error {
 			s.log.WithField("dst", dst).Debug("unchanged")
 			continue
 		}
-		if err := s.replicateOne(ctx, src, namespace); err != nil {
+		if base == nil {
+			base, err = s.prepareReplicaBase(src)
+			if err != nil {
+				return err
+			}
+		}
+		if err := s.replicateOne(ctx, base, src.GetResourceVersion(), namespace); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", dst, err))
 			continue
 		}
@@ -176,7 +201,7 @@ func (s *Session) listDestinationNamespaces(ctx context.Context) ([]string, erro
 		if s.task.sameCluster() && namespace.Name == s.task.srcNamespace {
 			continue
 		}
-		if namespace.DeletionTimestamp != nil || namespace.Status.Phase == "Terminating" {
+		if namespace.DeletionTimestamp != nil || namespace.Status.Phase == corev1.NamespaceTerminating {
 			continue
 		}
 		if s.task.dstNamespace.MatchString(namespace.Name) {
@@ -191,14 +216,12 @@ func (s *Session) fetchResource(ctx context.Context) (*unstructured.Unstructured
 	return s.srcDynClient.Resource(s.task.resource).Namespace(s.task.srcNamespace).Get(ctx, s.task.srcName, metaV1.GetOptions{})
 }
 
-func (s *Session) replicateOne(ctx context.Context, src *unstructured.Unstructured, namespace string) error {
-	obj, err := s.createReplicatedResource(src, namespace)
-	if err != nil {
-		return err
-	}
-	log := s.log.WithField("dst", s.task.dstCluster+":"+namespace+"/"+s.task.dstName).WithField("resourceVersion", src.GetResourceVersion())
+func (s *Session) replicateOne(ctx context.Context, base *unstructured.Unstructured, srcResourceVersion, namespace string) error {
+	obj := base.DeepCopy()
+	obj.SetNamespace(namespace)
+	log := s.log.WithField("dst", s.task.dstCluster+":"+namespace+"/"+s.task.dstName).WithField("resourceVersion", srcResourceVersion)
 	log.Info("replicating")
-	_, err = s.dstDynClient.Resource(s.task.resource).Namespace(namespace).Apply(ctx, s.task.dstName, obj, metaV1.ApplyOptions{
+	_, err := s.dstDynClient.Resource(s.task.resource).Namespace(namespace).Apply(ctx, s.task.dstName, obj, metaV1.ApplyOptions{
 		Force:        true,
 		FieldManager: FieldManagerReplikator,
 	})
@@ -209,7 +232,7 @@ func (s *Session) replicateOne(ctx context.Context, src *unstructured.Unstructur
 	return nil
 }
 
-func (s *Session) createReplicatedResource(src *unstructured.Unstructured, namespace string) (*unstructured.Unstructured, error) {
+func (s *Session) prepareReplicaBase(src *unstructured.Unstructured) (*unstructured.Unstructured, error) {
 	obj := src.DeepCopy()
 	var err error
 	obj, err = applyJSONPatch(obj, s.task.jsonpatch)
@@ -222,7 +245,7 @@ func (s *Session) createReplicatedResource(src *unstructured.Unstructured, names
 			return nil, fmt.Errorf("javascript: %w", err)
 		}
 	}
-	sanitizeForApply(obj, namespace, s.task.dstName)
+	sanitizeForApply(obj, "", s.task.dstName)
 	annotations := obj.GetAnnotations()
 	if annotations == nil {
 		annotations = map[string]string{}
@@ -295,12 +318,17 @@ func ownedByTask(obj *unstructured.Unstructured, task *Task) bool {
 // then pins the replica name and namespace. Modifications run before this so
 // patches can still see fields such as status.
 func sanitizeForApply(obj *unstructured.Unstructured, namespace, name string) {
+	if obj.Object == nil {
+		obj.Object = map[string]any{}
+	}
 	unstructured.RemoveNestedField(obj.Object, "status")
 	labels := obj.GetLabels()
 	annotations := obj.GetAnnotations()
 	obj.Object["metadata"] = map[string]any{}
 	obj.SetName(name)
-	obj.SetNamespace(namespace)
+	if namespace != "" {
+		obj.SetNamespace(namespace)
+	}
 	if len(labels) > 0 {
 		obj.SetLabels(labels)
 	}

@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"testing"
 
+	jsonpatch "github.com/evanphx/json-patch/v5"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 func TestEvaluateJavaScriptModification(t *testing.T) {
@@ -44,6 +46,23 @@ func TestEvaluateJavaScriptModificationRejectsInvalidScript(t *testing.T) {
 	_, err := EvaluateJavaScriptModification(`{"hello":"world"}`, `function(`)
 	require.Error(t, err)
 
-	_, err = EvaluateJavaScriptModification(`{"hello":"world"}`, `resource = undefined`)
+	for _, script := range []string{
+		`resource = undefined`,
+		`resource = null`,
+		`resource = "string"`,
+		`resource = 123`,
+		`resource = [1, 2, 3]`,
+	} {
+		_, err = EvaluateJavaScriptModification(`{"hello":"world"}`, script)
+		require.Error(t, err, "script: %s", script)
+	}
+}
+
+func TestApplyJSONPatchRejectsNullObject(t *testing.T) {
+	patch, err := jsonpatch.DecodePatch([]byte(`[{"op":"replace","path":"","value":null}]`))
+	require.NoError(t, err)
+
+	obj := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": "Secret"}}
+	_, err = applyJSONPatch(obj, patch)
 	require.Error(t, err)
 }

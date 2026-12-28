@@ -27,11 +27,11 @@ func (o RunOptions) pollInterval() time.Duration {
 // When the directory changes, tasks are replaced. A reload that fails to parse
 // leaves the previous tasks running.
 func Run(ctx context.Context, dir string, opts RunOptions) error {
-	digest, err := DigestTaskDefinitionsFromDir(dir)
+	snapshots, digest, err := readTaskFileSnapshots(dir)
 	if err != nil {
 		return err
 	}
-	tasks, err := loadTasksForOptions(dir, opts.TaskOptions)
+	tasks, err := loadTasksFromSnapshots(snapshots, opts.TaskOptions)
 	if err != nil {
 		return err
 	}
@@ -55,7 +55,7 @@ func Run(ctx context.Context, dir string, opts RunOptions) error {
 		case <-ticker.C:
 		}
 
-		next, err := DigestTaskDefinitionsFromDir(dir)
+		nextSnapshots, next, err := readTaskFileSnapshots(dir)
 		if err != nil {
 			if msg := err.Error(); msg != lastDigestErr {
 				logrus.WithError(err).Error("failed to digest task definitions")
@@ -68,7 +68,7 @@ func Run(ctx context.Context, dir string, opts RunOptions) error {
 			continue
 		}
 
-		tasks, err = loadTasksForOptions(dir, opts.TaskOptions)
+		tasks, err = loadTasksFromSnapshots(nextSnapshots, opts.TaskOptions)
 		if err != nil {
 			if msg := err.Error(); msg != lastReloadErr {
 				logrus.WithError(err).Error("failed to reload task definitions; keeping previous tasks")
@@ -89,8 +89,8 @@ func Run(ctx context.Context, dir string, opts RunOptions) error {
 	}
 }
 
-func loadTasksForOptions(dir string, opts TaskOptions) (TaskList, error) {
-	tasks, err := LoadTasks(dir)
+func loadTasksFromSnapshots(snapshots []taskFileSnapshot, opts TaskOptions) (TaskList, error) {
+	tasks, err := buildTasksFromSnapshots(snapshots)
 	if err != nil {
 		return nil, err
 	}

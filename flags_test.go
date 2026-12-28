@@ -30,11 +30,11 @@ func TestParseFlags(t *testing.T) {
 		DefaultClusterName: {InCluster: true},
 	}, flags.Kubeconfigs)
 
-	// Named kubeconfig in-cluster still registers default as in-cluster.
+	// Named kubeconfig in-cluster still registers default as implicit in-cluster.
 	flags, err = parseFlags([]string{"-kubeconfig", "cluster-b=$MY_KUBE_DIR/cluster-b"}, io.Discard)
 	require.NoError(t, err)
 	require.Equal(t, map[string]Kubeconfig{
-		DefaultClusterName: {InCluster: true},
+		DefaultClusterName: {InCluster: true, implicit: true},
 		"cluster-b":        {Path: "/etc/kubeconfigs/cluster-b"},
 	}, flags.Kubeconfigs)
 
@@ -68,7 +68,7 @@ func TestParseFlags(t *testing.T) {
 	flags, err = parseFlags([]string{"-kubeconfig", "cluster-b=/tmp/b"}, io.Discard)
 	require.NoError(t, err)
 	require.Equal(t, map[string]Kubeconfig{
-		DefaultClusterName: {Path: "/should/not/use"},
+		DefaultClusterName: {Path: "/should/not/use", implicit: true},
 		"cluster-b":        {Path: "/tmp/b"},
 	}, flags.Kubeconfigs)
 
@@ -88,14 +88,14 @@ func TestParseFlags(t *testing.T) {
 		"cluster-b": {Path: "/tmp/b"},
 	}, flags.Kubeconfigs)
 
-	// When ~/.kube/config exists, it is also registered as default.
+	// When ~/.kube/config exists, it is also registered as implicit default.
 	require.NoError(t, os.MkdirAll(filepath.Join(emptyHome, ".kube"), 0o755))
 	defaultFile := filepath.Join(emptyHome, ".kube", "config")
 	require.NoError(t, os.WriteFile(defaultFile, []byte("apiVersion: v1\n"), 0o644))
 	flags, err = parseFlags([]string{"-kubeconfig", "cluster-b=/tmp/b"}, io.Discard)
 	require.NoError(t, err)
 	require.Equal(t, map[string]Kubeconfig{
-		DefaultClusterName: {Path: defaultFile},
+		DefaultClusterName: {Path: defaultFile, implicit: true},
 		"cluster-b":        {Path: "/tmp/b"},
 	}, flags.Kubeconfigs)
 
@@ -185,8 +185,21 @@ func TestRESTConfig(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), `cluster "cluster-b"`)
 
+	// A broken implicit default cluster is skipped when explicit clusters are present.
 	t.Setenv("KUBERNETES_SERVICE_HOST", "")
 	t.Setenv("KUBERNETES_SERVICE_PORT", "")
+	implicitBroken := Flags{
+		Kubeconfigs: map[string]Kubeconfig{
+			DefaultClusterName: {InCluster: true, implicit: true},
+			"cluster-b":        {Path: pathB},
+		},
+	}
+	clients, err = implicitBroken.CreateKubernetesClients()
+	require.NoError(t, err)
+	require.Len(t, clients, 1)
+	require.Contains(t, clients, "cluster-b")
+	require.NotContains(t, clients, DefaultClusterName)
+
 	_, err = (Kubeconfig{InCluster: true}).restConfig()
 	require.Error(t, err)
 }
