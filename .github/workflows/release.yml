@@ -29,6 +29,7 @@ jobs:
         uses: docker/setup-buildx-action@v4
 
       - name: docker-login-ghcr
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -36,10 +37,19 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: docker-login-dockerhub
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v4
         with:
           username: yankeguo
           password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: docker-login-quay
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_PASSWORD }}
 
       - name: docker-meta
         id: meta
@@ -47,6 +57,7 @@ jobs:
         with:
           images: |-
             ghcr.io/${{ github.repository }}
+            quay.io/yankeguo/replikator
             ${{ github.repository }}
           tags: |-
             type=raw,value=latest,enable={{is_default_branch}}

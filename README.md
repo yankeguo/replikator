@@ -25,6 +25,7 @@ replikator --conf CONFIG_DIR \
 ```
 yankeguo/replikator
 ghcr.io/yankeguo/replikator
+quay.io/yankeguo/replikator
 ```
 
 **Mount the kubeconfig file to `/root/.kube/config`, or setup RBAC for in-cluster authentication**
