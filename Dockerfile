@@ -1,6 +1,6 @@
 ARG VERSION="dev"
 
-FROM golang:1.26 AS builder
+FROM golang:1.27 AS builder
 
 ARG VERSION
 
@@ -12,7 +12,7 @@ ADD . .
 
 RUN go build -trimpath -ldflags="-s -w -X main.AppVersion=${VERSION}" -o /replikator ./cmd/replikator
 
-FROM alpine:3.22
+FROM alpine:3.25
 
 RUN apk add --no-cache ca-certificates tini
 
