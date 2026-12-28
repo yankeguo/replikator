@@ -31,7 +31,7 @@ func Run(ctx context.Context, dir string, opts RunOptions) error {
 	if err != nil {
 		return err
 	}
-	tasks, err := LoadTasks(dir)
+	tasks, err := loadTasksForOptions(dir, opts.TaskOptions)
 	if err != nil {
 		return err
 	}
@@ -68,7 +68,7 @@ func Run(ctx context.Context, dir string, opts RunOptions) error {
 			continue
 		}
 
-		tasks, err = LoadTasks(dir)
+		tasks, err = loadTasksForOptions(dir, opts.TaskOptions)
 		if err != nil {
 			if msg := err.Error(); msg != lastReloadErr {
 				logrus.WithError(err).Error("failed to reload task definitions; keeping previous tasks")
@@ -87,6 +87,17 @@ func Run(ctx context.Context, dir string, opts RunOptions) error {
 		}
 		cancel, done = startTasks(ctx, tasks, opts.TaskOptions)
 	}
+}
+
+func loadTasksForOptions(dir string, opts TaskOptions) (TaskList, error) {
+	tasks, err := LoadTasks(dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := opts.ValidateTasks(tasks); err != nil {
+		return nil, err
+	}
+	return tasks, nil
 }
 
 func startTasks(ctx context.Context, tasks TaskList, opts TaskOptions) (context.CancelFunc, <-chan struct{}) {

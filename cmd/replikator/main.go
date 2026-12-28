@@ -46,7 +46,7 @@ func main() {
 		return
 	}
 
-	client, dynClient, err := flags.CreateKubernetesClient()
+	clients, err := flags.CreateKubernetesClients()
 	if err != nil {
 		return
 	}
@@ -58,8 +58,7 @@ func main() {
 	started = true
 	err = replikator.Run(ctx, flags.Conf, replikator.RunOptions{
 		TaskOptions: replikator.TaskOptions{
-			Client:        client,
-			DynamicClient: dynClient,
+			Clusters: clients,
 		},
 	})
 }

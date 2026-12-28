@@ -59,10 +59,12 @@ func (defs TaskDefinitionList) Build() (TaskList, error) {
 type TaskDefinition struct {
 	Resource string `yaml:"resource"`
 	Source   struct {
+		Cluster   string `yaml:"cluster"`
 		Namespace string `yaml:"namespace"`
 		Name      string `yaml:"name"`
 	} `yaml:"source"`
 	Target struct {
+		Cluster   string `yaml:"cluster"`
 		Namespace string `yaml:"namespace"`
 		Name      string `yaml:"name"`
 	} `yaml:"target"`
@@ -84,11 +86,15 @@ func (def TaskDefinition) Build() (*Task, error) {
 }
 
 func (def TaskDefinition) build() (*Task, error) {
-	out := &Task{}
+	out := &Task{
+		origin: def.origin,
+	}
 
 	def.Resource = strings.TrimSpace(def.Resource)
+	def.Source.Cluster = strings.TrimSpace(def.Source.Cluster)
 	def.Source.Namespace = strings.TrimSpace(def.Source.Namespace)
 	def.Source.Name = strings.TrimSpace(def.Source.Name)
+	def.Target.Cluster = strings.TrimSpace(def.Target.Cluster)
 	def.Target.Namespace = strings.TrimSpace(def.Target.Namespace)
 	def.Target.Name = strings.TrimSpace(def.Target.Name)
 
@@ -101,7 +107,18 @@ func (def TaskDefinition) build() (*Task, error) {
 	}
 	out.resource = resource
 
+	if def.Source.Cluster == "" {
+		def.Source.Cluster = DefaultClusterName
+	}
+	if err := validateClusterName("source.cluster", def.Source.Cluster); err != nil {
+		return nil, err
+	}
+	out.srcCluster = def.Source.Cluster
+
 	if def.Source.Namespace == "" {
+		if def.Source.Cluster != DefaultClusterName {
+			return nil, errors.New("source.namespace is required")
+		}
 		ns, readErr := readInClusterNamespace()
 		ns = strings.TrimSpace(ns)
 		if readErr != nil || ns == "" {
@@ -121,6 +138,14 @@ func (def TaskDefinition) build() (*Task, error) {
 		return nil, err
 	}
 	out.srcName = def.Source.Name
+
+	if def.Target.Cluster == "" {
+		def.Target.Cluster = DefaultClusterName
+	}
+	if err := validateClusterName("target.cluster", def.Target.Cluster); err != nil {
+		return nil, err
+	}
+	out.dstCluster = def.Target.Cluster
 
 	if def.Target.Namespace == "" {
 		return nil, errors.New("target.namespace is required")
@@ -152,6 +177,15 @@ func (def TaskDefinition) build() (*Task, error) {
 	}
 	out.javascript = strings.TrimSpace(def.Modification.Javascript)
 	return out, nil
+}
+
+var clusterNamePattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$`)
+
+func validateClusterName(field, value string) error {
+	if !clusterNamePattern.MatchString(value) {
+		return fmt.Errorf("%s %q: must consist of alphanumeric characters, '-', '_' or '.', and start and end with an alphanumeric character", field, value)
+	}
+	return nil
 }
 
 func validateDNS1123Label(field, value string) error {

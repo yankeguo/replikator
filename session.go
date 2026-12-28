@@ -37,12 +37,23 @@ func (list SessionList) Run(ctx context.Context) {
 // Session replicates one task.
 type Session struct {
 	task               *Task
-	client             kubernetes.Interface
-	dynClient          dynamic.Interface
+	srcDynClient       dynamic.Interface
+	dstClient          kubernetes.Interface
+	dstDynClient       dynamic.Interface
 	log                *logrus.Entry
 	versions           map[string]string
 	fullSyncInterval   time.Duration
 	watchRetryInterval time.Duration
+}
+
+func (s *Session) validateClients() error {
+	if s.srcDynClient == nil {
+		return fmt.Errorf("source cluster %q is not configured", s.task.srcCluster)
+	}
+	if s.dstClient == nil || s.dstDynClient == nil {
+		return fmt.Errorf("target cluster %q is not configured", s.task.dstCluster)
+	}
+	return nil
 }
 
 // Run replicates until ctx is cancelled.
@@ -98,6 +109,9 @@ func (s *Session) reconcile(ctx context.Context, req reconcileRequest) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := s.validateClients(); err != nil {
+		return err
+	}
 
 	src, err := s.fetchResource(ctx)
 	if apierrors.IsNotFound(err) {
@@ -123,12 +137,13 @@ func (s *Session) reconcile(ctx context.Context, req reconcileRequest) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		dst := s.task.dstCluster + ":" + namespace + "/" + s.task.dstName
 		if !req.forces(namespace) && s.versions[namespace] == fingerprint {
-			s.log.WithField("dst", namespace+"/"+s.task.dstName).Debug("unchanged")
+			s.log.WithField("dst", dst).Debug("unchanged")
 			continue
 		}
 		if err := s.replicateOne(ctx, src, namespace); err != nil {
-			errs = append(errs, fmt.Errorf("%s/%s: %w", namespace, s.task.dstName, err))
+			errs = append(errs, fmt.Errorf("%s: %w", dst, err))
 			continue
 		}
 		s.versions[namespace] = fingerprint
@@ -142,7 +157,7 @@ func (s *Session) destinationNamespaces(ctx context.Context, req reconcileReques
 	}
 	namespaces := make([]string, 0, len(req.names))
 	for namespace := range req.names {
-		if namespace == s.task.srcNamespace || !s.task.dstNamespace.MatchString(namespace) {
+		if (s.task.sameCluster() && namespace == s.task.srcNamespace) || !s.task.dstNamespace.MatchString(namespace) {
 			continue
 		}
 		namespaces = append(namespaces, namespace)
@@ -152,13 +167,13 @@ func (s *Session) destinationNamespaces(ctx context.Context, req reconcileReques
 }
 
 func (s *Session) listDestinationNamespaces(ctx context.Context) ([]string, error) {
-	list, err := s.client.CoreV1().Namespaces().List(ctx, metaV1.ListOptions{})
+	list, err := s.dstClient.CoreV1().Namespaces().List(ctx, metaV1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("list namespaces: %w", err)
 	}
 	namespaces := make([]string, 0, len(list.Items))
 	for _, namespace := range list.Items {
-		if namespace.Name == s.task.srcNamespace {
+		if s.task.sameCluster() && namespace.Name == s.task.srcNamespace {
 			continue
 		}
 		if namespace.DeletionTimestamp != nil || namespace.Status.Phase == "Terminating" {
@@ -173,7 +188,7 @@ func (s *Session) listDestinationNamespaces(ctx context.Context) ([]string, erro
 }
 
 func (s *Session) fetchResource(ctx context.Context) (*unstructured.Unstructured, error) {
-	return s.dynClient.Resource(s.task.resource).Namespace(s.task.srcNamespace).Get(ctx, s.task.srcName, metaV1.GetOptions{})
+	return s.srcDynClient.Resource(s.task.resource).Namespace(s.task.srcNamespace).Get(ctx, s.task.srcName, metaV1.GetOptions{})
 }
 
 func (s *Session) replicateOne(ctx context.Context, src *unstructured.Unstructured, namespace string) error {
@@ -181,9 +196,9 @@ func (s *Session) replicateOne(ctx context.Context, src *unstructured.Unstructur
 	if err != nil {
 		return err
 	}
-	log := s.log.WithField("dst", namespace+"/"+s.task.dstName).WithField("resourceVersion", src.GetResourceVersion())
+	log := s.log.WithField("dst", s.task.dstCluster+":"+namespace+"/"+s.task.dstName).WithField("resourceVersion", src.GetResourceVersion())
 	log.Info("replicating")
-	_, err = s.dynClient.Resource(s.task.resource).Namespace(namespace).Apply(ctx, s.task.dstName, obj, metaV1.ApplyOptions{
+	_, err = s.dstDynClient.Resource(s.task.resource).Namespace(namespace).Apply(ctx, s.task.dstName, obj, metaV1.ApplyOptions{
 		Force:        true,
 		FieldManager: FieldManagerReplikator,
 	})
@@ -213,6 +228,7 @@ func (s *Session) createReplicatedResource(src *unstructured.Unstructured, names
 		annotations = map[string]string{}
 	}
 	annotations[AnnotationManaged] = "true"
+	annotations[AnnotationSourceCluster] = s.task.srcCluster
 	annotations[AnnotationSourceNamespace] = s.task.srcNamespace
 	annotations[AnnotationSourceName] = s.task.srcName
 	obj.SetAnnotations(annotations)
@@ -240,31 +256,39 @@ func (s *Session) deleteReplicas(ctx context.Context) error {
 }
 
 func (s *Session) deleteReplica(ctx context.Context, namespace string) error {
-	client := s.dynClient.Resource(s.task.resource).Namespace(namespace)
+	client := s.dstDynClient.Resource(s.task.resource).Namespace(namespace)
+	dst := s.task.dstCluster + ":" + namespace + "/" + s.task.dstName
 	obj, err := client.Get(ctx, s.task.dstName, metaV1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		delete(s.versions, namespace)
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("get %s/%s: %w", namespace, s.task.dstName, err)
+		return fmt.Errorf("get %s: %w", dst, err)
 	}
 	if !ownedByTask(obj, s.task) {
 		return nil
 	}
 	if err := client.Delete(ctx, s.task.dstName, metaV1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("delete %s/%s: %w", namespace, s.task.dstName, err)
+		return fmt.Errorf("delete %s: %w", dst, err)
 	}
 	delete(s.versions, namespace)
-	s.log.WithField("dst", namespace+"/"+s.task.dstName).Info("deleted replica")
+	s.log.WithField("dst", dst).Info("deleted replica")
 	return nil
 }
 
 func ownedByTask(obj *unstructured.Unstructured, task *Task) bool {
 	annotations := obj.GetAnnotations()
-	return annotations[AnnotationManaged] == "true" &&
-		annotations[AnnotationSourceNamespace] == task.srcNamespace &&
-		annotations[AnnotationSourceName] == task.srcName
+	if annotations[AnnotationManaged] != "true" ||
+		annotations[AnnotationSourceNamespace] != task.srcNamespace ||
+		annotations[AnnotationSourceName] != task.srcName {
+		return false
+	}
+	srcCluster := annotations[AnnotationSourceCluster]
+	if srcCluster == "" {
+		return task.sameCluster() && task.srcCluster == DefaultClusterName
+	}
+	return srcCluster == task.srcCluster
 }
 
 // sanitizeForApply drops status and identity metadata that must not be copied,

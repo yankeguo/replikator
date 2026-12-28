@@ -4,13 +4,21 @@
 
 A kubernetes resource replicator.
 
-`replikator` watches a resource in a namespace, and replicates it to other namespaces.
+`replikator` watches a resource in a namespace, and replicates it to other namespaces (within the same cluster or across clusters).
 
 ## Usage
 
 ```bash
+# single cluster (default)
 replikator --conf CONFIG_DIR --kubeconfig path/to/kubeconfig
+
+# multiple clusters (default + named clusters)
+replikator --conf CONFIG_DIR \
+  --kubeconfig path/to/kubeconfig-default \
+  --kubeconfig cluster-b=/path/to/kubeconfig/cluster-b
 ```
+
+`--kubeconfig` may be specified multiple times using either `PATH` (configures the `default` cluster) or `NAME=PATH` (configures a named cluster). When `default` is not explicitly configured via `--kubeconfig`, it falls back to in-cluster credentials, `$KUBECONFIG`, or `~/.kube/config`.
 
 ## Container Image
 
@@ -29,11 +37,11 @@ ghcr.io/yankeguo/replikator
 
 ## Behavior
 
-- The source namespace is never a replication target, even when `target.namespace` matches it. Namespaces that are terminating are skipped.
+- When replicating within the same cluster (`source.cluster == target.cluster`), the source namespace is never a replication target, even when `target.namespace` matches it. When replicating across clusters, a target namespace with the same name as `source.namespace` is replicated normally. Namespaces that are terminating are skipped.
 - Replicas are written with server-side apply and forced to match the transformed source. The field manager is `io.github.yankeguo/replikator`.
-- Each replica is annotated with `replikator.yankeguo.github.io/managed`, `source-namespace`, and `source-name`. When the source object is deleted, only replicas carrying those annotations are deleted.
+- Each replica is annotated with `replikator.yankeguo.github.io/managed`, `source-cluster`, `source-namespace`, and `source-name`. When the source object is deleted, only replicas carrying matching annotations are deleted.
 - An unchanged source is not written again. A full resync runs every 10 minutes, and again whenever a watch reconnects, so a deleted replica is created again.
-- Inside a cluster, `source.namespace` may be omitted. It then defaults to the pod namespace.
+- Inside a cluster, `source.namespace` may be omitted when `source.cluster` is `default`. It then defaults to the pod namespace.
 
 Modifications run before volatile metadata is removed, so a JSON patch can still target fields such as `/status` or `/spec/clusterIP`. `metadata.resourceVersion`, `uid`, `managedFields`, `ownerReferences`, and `status` are not copied.
 
@@ -44,13 +52,17 @@ resource: secrets
 
 # replication source
 source:
-  # source namespace; optional in-cluster, where it defaults to the pod namespace
+  # source cluster name, optional, defaults to "default"
+  cluster: default
+  # source namespace; optional in-cluster for the default cluster, where it defaults to the pod namespace
   namespace: kube-ingress
   # source resource name, required
   name: tls-cluster-wildcard
 
 # replication target
 target:
+  # target cluster name, optional, defaults to "default"
+  cluster: cluster-b
   # target namespace regexp, required
   namespace: .+
   # target resource name, optional, default to source name

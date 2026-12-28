@@ -131,6 +131,7 @@ func TestReconcileCopiesSourceAndSkipsUnchanged(t *testing.T) {
 		require.Empty(t, got.GetResourceVersion())
 		require.Equal(t, map[string]string{"app": "demo", "copied": "yes"}, got.GetLabels())
 		require.Equal(t, "true", got.GetAnnotations()[AnnotationManaged])
+		require.Equal(t, DefaultClusterName, got.GetAnnotations()[AnnotationSourceCluster])
 		require.Equal(t, "src-ns", got.GetAnnotations()[AnnotationSourceNamespace])
 		require.Equal(t, "src", got.GetAnnotations()[AnnotationSourceName])
 		require.Equal(t, "keep", got.GetAnnotations()["note"])
@@ -250,7 +251,7 @@ func TestWatchDispatchesEvents(t *testing.T) {
 	resWatcher := watch.NewRaceFreeFake()
 	selector := make(chan string, 1)
 
-	session.client.(*kubernetesfake.Clientset).PrependWatchReactor("namespaces", func(action clienttesting.Action) (bool, watch.Interface, error) {
+	session.dstClient.(*kubernetesfake.Clientset).PrependWatchReactor("namespaces", func(action clienttesting.Action) (bool, watch.Interface, error) {
 		return true, nsWatcher, nil
 	})
 	dyn.PrependWatchReactor("*", func(action clienttesting.Action) (bool, watch.Interface, error) {
@@ -327,5 +328,167 @@ func TestWatchDispatchesEvents(t *testing.T) {
 		require.Contains(t, err.Error(), "boom")
 	case <-time.After(2 * time.Second):
 		t.Fatal("watch error was not returned")
+	}
+}
+
+func TestCrossClusterReconcileAndDelete(t *testing.T) {
+	srcClient := kubernetesfake.NewSimpleClientset()
+	srcDyn := fake.NewSimpleDynamicClient(runtime.NewScheme(), testSecret("shared-ns", "src", "YQ=="))
+	installApplyReactor(srcDyn)
+
+	dstClient := kubernetesfake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "shared-ns"}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "dst-a"}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "other"}},
+	)
+	dstDyn := fake.NewSimpleDynamicClient(runtime.NewScheme())
+	installApplyReactor(dstDyn)
+
+	def := TaskDefinition{}
+	def.Resource = "secrets"
+	def.Source.Cluster = "cluster-a"
+	def.Source.Namespace = "shared-ns"
+	def.Source.Name = "src"
+	def.Target.Cluster = "cluster-b"
+	def.Target.Namespace = "(shared-ns|dst-.*)"
+	def.Target.Name = "copy"
+	task, err := def.Build()
+	require.NoError(t, err)
+
+	session := task.NewSession(TaskOptions{
+		Clusters: map[string]ClusterClient{
+			"cluster-a": {Client: srcClient, DynamicClient: srcDyn},
+			"cluster-b": {Client: dstClient, DynamicClient: dstDyn},
+		},
+	})
+
+	err = session.reconcile(context.Background(), reconcileRequest{all: true, forceAll: true})
+	require.NoError(t, err)
+	require.Equal(t, 0, patchCount(srcDyn))
+	require.Equal(t, 2, patchCount(dstDyn))
+
+	// Same-named namespace on the target cluster IS replicated across clusters.
+	for _, namespace := range []string{"shared-ns", "dst-a"} {
+		stored, err := dstDyn.Tracker().Get(secretGVR, namespace, "copy")
+		require.NoError(t, err)
+		got := stored.(*unstructured.Unstructured)
+		require.Equal(t, "true", got.GetAnnotations()[AnnotationManaged])
+		require.Equal(t, "cluster-a", got.GetAnnotations()[AnnotationSourceCluster])
+		require.Equal(t, "shared-ns", got.GetAnnotations()[AnnotationSourceNamespace])
+		require.Equal(t, "src", got.GetAnnotations()[AnnotationSourceName])
+	}
+	_, err = dstDyn.Tracker().Get(secretGVR, "other", "copy")
+	require.True(t, apierrors.IsNotFound(err))
+
+	// Replica from another source cluster in the same destination namespace must not be deleted.
+	otherClusterReplica := testSecret("dst-a", "copy", "other")
+	otherClusterReplica.SetAnnotations(map[string]string{
+		AnnotationManaged:         "true",
+		AnnotationSourceCluster:   "cluster-c",
+		AnnotationSourceNamespace: "shared-ns",
+		AnnotationSourceName:      "src",
+	})
+	require.NoError(t, dstDyn.Tracker().Update(secretGVR, otherClusterReplica, "dst-a"))
+
+	// Delete source in cluster-a: shared-ns/copy (owned by cluster-a) is deleted, dst-a/copy (owned by cluster-c) stays.
+	require.NoError(t, srcDyn.Tracker().Delete(secretGVR, "shared-ns", "src"))
+	err = session.reconcile(context.Background(), reconcileRequest{all: true, forceAll: true})
+	require.NoError(t, err)
+	_, err = dstDyn.Tracker().Get(secretGVR, "shared-ns", "copy")
+	require.True(t, apierrors.IsNotFound(err))
+	_, err = dstDyn.Tracker().Get(secretGVR, "dst-a", "copy")
+	require.NoError(t, err)
+}
+
+func TestLegacyReplicaOwnershipCompatibility(t *testing.T) {
+	legacy := testSecret("dst-a", "copy", "YQ==")
+	legacy.SetAnnotations(map[string]string{
+		AnnotationManaged:         "true",
+		AnnotationSourceNamespace: "src-ns",
+		AnnotationSourceName:      "src",
+	})
+
+	defaultDef := TaskDefinition{}
+	defaultDef.Resource = "secrets"
+	defaultDef.Source.Namespace = "src-ns"
+	defaultDef.Source.Name = "src"
+	defaultDef.Target.Namespace = "dst-.*"
+	defaultDef.Target.Name = "copy"
+	defaultTask, err := defaultDef.Build()
+	require.NoError(t, err)
+	require.True(t, ownedByTask(legacy, defaultTask))
+
+	crossDef := defaultDef
+	crossDef.Source.Cluster = "cluster-a"
+	crossDef.Target.Cluster = "default"
+	crossTask, err := crossDef.Build()
+	require.NoError(t, err)
+	require.False(t, ownedByTask(legacy, crossTask))
+}
+
+func TestCrossClusterWatchDispatchesSameNamedNamespace(t *testing.T) {
+	srcClient := kubernetesfake.NewSimpleClientset()
+	srcDyn := fake.NewSimpleDynamicClient(runtime.NewScheme(), testSecret("shared-ns", "src", "YQ=="))
+	dstClient := kubernetesfake.NewSimpleClientset()
+	dstDyn := fake.NewSimpleDynamicClient(runtime.NewScheme())
+
+	nsWatcher := watch.NewRaceFreeFake()
+	resWatcher := watch.NewRaceFreeFake()
+	dstClient.PrependWatchReactor("namespaces", func(action clienttesting.Action) (bool, watch.Interface, error) {
+		return true, nsWatcher, nil
+	})
+	srcDyn.PrependWatchReactor("*", func(action clienttesting.Action) (bool, watch.Interface, error) {
+		return true, resWatcher, nil
+	})
+
+	def := TaskDefinition{}
+	def.Resource = "secrets"
+	def.Source.Cluster = "cluster-a"
+	def.Source.Namespace = "shared-ns"
+	def.Source.Name = "src"
+	def.Target.Cluster = "cluster-b"
+	def.Target.Namespace = ".+"
+	def.Target.Name = "copy"
+	task, err := def.Build()
+	require.NoError(t, err)
+
+	session := task.NewSession(TaskOptions{
+		Clusters: map[string]ClusterClient{
+			"cluster-a": {Client: srcClient, DynamicClient: srcDyn},
+			"cluster-b": {Client: dstClient, DynamicClient: dstDyn},
+		},
+	})
+
+	q := newTriggerQueue()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- session.watchOnce(ctx, q)
+	}()
+
+	select {
+	case <-q.notify:
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing initial sync")
+	}
+	q.drain()
+
+	// Adding a namespace with the same name as source.namespace on cluster-b triggers sync.
+	nsWatcher.Add(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "shared-ns"}})
+	select {
+	case <-q.notify:
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing cross-cluster same-named namespace sync")
+	}
+	req := q.drain()
+	require.Contains(t, req.names, "shared-ns")
+
+	cancel()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("watchOnce did not return on cancel")
 	}
 }

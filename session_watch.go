@@ -49,20 +49,23 @@ func (s *Session) watchOnce(ctx context.Context, q *triggerQueue) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := s.validateClients(); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	resourceWatch, err := s.dynClient.Resource(s.task.resource).Namespace(s.task.srcNamespace).Watch(ctx, metaV1.ListOptions{
+	resourceWatch, err := s.srcDynClient.Resource(s.task.resource).Namespace(s.task.srcNamespace).Watch(ctx, metaV1.ListOptions{
 		FieldSelector: fields.OneTermEqualSelector("metadata.name", s.task.srcName).String(),
 	})
 	if err != nil {
-		return fmt.Errorf("watch source: %w", err)
+		return fmt.Errorf("watch source (%s): %w", s.task.srcCluster, err)
 	}
 	defer resourceWatch.Stop()
 
-	namespaceWatch, err := s.client.CoreV1().Namespaces().Watch(ctx, metaV1.ListOptions{})
+	namespaceWatch, err := s.dstClient.CoreV1().Namespaces().Watch(ctx, metaV1.ListOptions{})
 	if err != nil {
-		return fmt.Errorf("watch namespaces: %w", err)
+		return fmt.Errorf("watch namespaces (%s): %w", s.task.dstCluster, err)
 	}
 	defer namespaceWatch.Stop()
 
@@ -155,7 +158,7 @@ func (s *Session) handleNamespaceEvent(event watch.Event, q *triggerQueue) error
 	switch event.Type {
 	case watch.Added:
 		name := s.eventName(event)
-		if name == "" || name == s.task.srcNamespace {
+		if name == "" || (s.task.sameCluster() && name == s.task.srcNamespace) {
 			return nil
 		}
 		if !s.task.dstNamespace.MatchString(name) || objectTerminating(event.Object) {

@@ -47,8 +47,10 @@ func TestTaskDefBuild(t *testing.T) {
 		Version:  "v1",
 		Resource: "deployments",
 	}, tsk.resource)
+	require.Equal(t, DefaultClusterName, tsk.srcCluster)
 	require.Equal(t, "auto-ops", tsk.srcNamespace)
 	require.Equal(t, "default-registry", tsk.srcName)
+	require.Equal(t, DefaultClusterName, tsk.dstCluster)
 	require.Equal(t, ".+", tsk.dstNamespace.String())
 	require.Equal(t, "custom-registry", tsk.dstName)
 	require.Equal(t, "var a = 0;", tsk.javascript)
@@ -224,6 +226,73 @@ func TestSourceNamespaceDefaultsToServiceAccount(t *testing.T) {
 	def.Target.Namespace = ".+"
 	task, err := def.Build()
 	require.NoError(t, err)
+	require.Equal(t, DefaultClusterName, task.srcCluster)
 	require.Equal(t, "pod-ns", task.srcNamespace)
 	require.Equal(t, "demo", task.dstName)
+
+	// Non-default source cluster must specify source.namespace explicitly.
+	def.Source.Cluster = "cluster-b"
+	_, err = def.Build()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "source.namespace")
+}
+
+func TestTaskDefClustersAndDeduplication(t *testing.T) {
+	dir := t.TempDir()
+	body := []byte(`
+resource: secrets
+source:
+  namespace: default
+  name: demo
+target:
+  namespace: ".+"
+---
+resource: secrets
+source:
+  cluster: default
+  namespace: default
+  name: demo
+target:
+  cluster: cluster-b
+  namespace: ".+"
+---
+resource: secrets
+source:
+  cluster: cluster-a
+  namespace: default
+  name: demo
+target:
+  cluster: cluster-b
+  namespace: ".+"
+`)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "tasks.yaml"), body, 0o644))
+
+	tasks, err := LoadTasks(dir)
+	require.NoError(t, err)
+	require.Len(t, tasks, 3)
+	require.Equal(t, DefaultClusterName, tasks[0].srcCluster)
+	require.Equal(t, DefaultClusterName, tasks[0].dstCluster)
+	require.True(t, tasks[0].sameCluster())
+	require.Equal(t, DefaultClusterName, tasks[1].srcCluster)
+	require.Equal(t, "cluster-b", tasks[1].dstCluster)
+	require.False(t, tasks[1].sameCluster())
+	require.Equal(t, "cluster-a", tasks[2].srcCluster)
+	require.Equal(t, "cluster-b", tasks[2].dstCluster)
+
+	// Invalid cluster names are rejected.
+	bad := TaskDefinition{}
+	bad.Resource = "secrets"
+	bad.Source.Cluster = "bad/cluster"
+	bad.Source.Namespace = "default"
+	bad.Source.Name = "demo"
+	bad.Target.Namespace = ".+"
+	_, err = bad.Build()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "source.cluster")
+
+	bad.Source.Cluster = "cluster-a"
+	bad.Target.Cluster = "-bad"
+	_, err = bad.Build()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "target.cluster")
 }
