@@ -12,13 +12,19 @@ A kubernetes resource replicator.
 # single cluster (default)
 replikator --conf CONFIG_DIR --kubeconfig path/to/kubeconfig
 
-# multiple clusters (default + named clusters)
+# multiple clusters via repeatable --kubeconfigs (comma-separated name=path also supported)
 replikator --conf CONFIG_DIR \
   --kubeconfig path/to/kubeconfig-default \
-  --kubeconfig cluster-b=/path/to/kubeconfig/cluster-b
+  --kubeconfigs cluster-b=/path/to/kubeconfig/cluster-b \
+  --kubeconfigs cluster-c=/path/to/kubeconfig/cluster-c
+
+# or via KUBECONFIGS environment variable (comma-separated name=path)
+KUBECONFIGS="cluster-b=/path/to/kubeconfig/cluster-b,cluster-c=/path/to/kubeconfig/cluster-c" \
+  replikator --conf CONFIG_DIR
 ```
 
-`--kubeconfig` may be specified multiple times using either `PATH` (configures the `default` cluster) or `NAME=PATH` (configures a named cluster). When `default` is not explicitly configured via `--kubeconfig`, it falls back to in-cluster credentials, `$KUBECONFIG`, or `~/.kube/config`.
+- `--kubeconfig` configures only the `default` cluster (matching `$KUBECONFIG`). When omitted, `default` falls back to in-cluster credentials, `$KUBECONFIG`, or `~/.kube/config`.
+- `--kubeconfigs` (repeatable) and `$KUBECONFIGS` (comma-separated `<name>=<path>`) configure additional named clusters; CLI `--kubeconfigs` overrides matching names from `$KUBECONFIGS`.
 
 ## Container Image
 

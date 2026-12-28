@@ -120,22 +120,16 @@ func parseBootstrapArgs(args []string, env BootstrapEnv) (string, map[string]kub
 		fs.PrintDefaults()
 	}
 
-	explicitCount := 0
-	fs.Func("kubeconfig", "(optional) path to kubeconfig file, or name=path for a named cluster (repeatable)", func(val string) error {
-		name, path, err := parseKubeconfigFlag(val, env.Getenv)
-		if err != nil {
-			return err
-		}
-		if _, exists := specs[name]; exists {
-			return fmt.Errorf("duplicate kubeconfig for cluster %q", name)
-		}
-		specs[name] = kubeconfigSpec{path: path}
-		explicitCount++
-		return nil
-	})
-
-	var confRaw string
+	var (
+		confRaw       string
+		kubeconfigRaw string
+		cliNamed      = map[string]kubeconfigSpec{}
+	)
 	fs.StringVar(&confRaw, "conf", ".", "path to the configuration directory")
+	fs.StringVar(&kubeconfigRaw, "kubeconfig", "", "(optional) path to the kubeconfig file for the default cluster")
+	fs.Func("kubeconfigs", "(optional) comma-separated name=path entries for named clusters (repeatable)", func(val string) error {
+		return parseKubeconfigsList(val, env.Getenv, cliNamed)
+	})
 	if err := fs.Parse(args); err != nil {
 		return "", nil, err
 	}
@@ -146,6 +140,27 @@ func parseBootstrapArgs(args []string, env BootstrapEnv) (string, map[string]kub
 	}
 	confDir := filepath.Clean(expandedConf)
 
+	// 1. Parse KUBECONFIGS environment variable (lowest priority for named clusters).
+	if rawEnv := strings.TrimSpace(env.Getenv("KUBECONFIGS")); rawEnv != "" {
+		if err := parseKubeconfigsList(rawEnv, env.Getenv, specs); err != nil {
+			return "", nil, fmt.Errorf("KUBECONFIGS: %w", err)
+		}
+	}
+
+	// 2. Apply --kubeconfigs CLI flags (overrides KUBECONFIGS env entries of the same name).
+	for name, spec := range cliNamed {
+		specs[name] = spec
+	}
+
+	// 3. Apply --kubeconfig CLI flag for the default cluster (conflicts with CLI --kubeconfigs default=...).
+	if expandedDefault := strings.TrimSpace(os.Expand(kubeconfigRaw, env.Getenv)); expandedDefault != "" {
+		if _, dup := cliNamed[DefaultClusterName]; dup {
+			return "", nil, fmt.Errorf("duplicate kubeconfig for cluster %q", DefaultClusterName)
+		}
+		specs[DefaultClusterName] = kubeconfigSpec{path: filepath.Clean(expandedDefault)}
+	}
+
+	explicitCount := len(specs)
 	if _, hasDefault := specs[DefaultClusterName]; !hasDefault {
 		implicit := explicitCount > 0
 		switch {
@@ -176,22 +191,45 @@ func parseBootstrapArgs(args []string, env BootstrapEnv) (string, map[string]kub
 	return confDir, specs, nil
 }
 
-func parseKubeconfigFlag(raw string, getenv func(string) string) (string, string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", "", errors.New("kubeconfig is required")
+func parseKubeconfigsList(raw string, getenv func(string) string, dst map[string]kubeconfigSpec) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return errors.New("kubeconfigs entry is required")
 	}
-	name := DefaultClusterName
-	path := raw
-	if idx := strings.IndexByte(raw, '='); idx >= 0 && !strings.ContainsAny(raw[:idx], `/\`) {
-		name = strings.TrimSpace(raw[:idx])
-		path = strings.TrimSpace(raw[idx+1:])
-		if name == "" {
-			return "", "", fmt.Errorf("invalid kubeconfig %q: cluster name is required", raw)
+	parsed := 0
+	for _, entry := range strings.Split(trimmed, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
 		}
-		if err := validateClusterName("kubeconfig cluster", name); err != nil {
-			return "", "", err
+		name, path, err := parseNamedKubeconfig(entry, getenv)
+		if err != nil {
+			return err
 		}
+		if _, exists := dst[name]; exists {
+			return fmt.Errorf("duplicate kubeconfig for cluster %q", name)
+		}
+		dst[name] = kubeconfigSpec{path: path}
+		parsed++
+	}
+	if parsed == 0 {
+		return errors.New("kubeconfigs entry is required")
+	}
+	return nil
+}
+
+func parseNamedKubeconfig(raw string, getenv func(string) string) (string, string, error) {
+	idx := strings.IndexByte(raw, '=')
+	if idx < 0 {
+		return "", "", fmt.Errorf("invalid kubeconfig %q: expected name=path", raw)
+	}
+	name := strings.TrimSpace(raw[:idx])
+	path := strings.TrimSpace(raw[idx+1:])
+	if name == "" {
+		return "", "", fmt.Errorf("invalid kubeconfig %q: cluster name is required", raw)
+	}
+	if err := validateClusterName("kubeconfig cluster", name); err != nil {
+		return "", "", err
 	}
 	path = strings.TrimSpace(os.Expand(path, getenv))
 	if path == "" {
