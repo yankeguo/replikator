@@ -2,18 +2,22 @@ package replikator
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
 )
 
-// RunOptions controls the configuration supervisor.
+// RunOptions controls the configuration supervisor and its sessions.
 type RunOptions struct {
-	TaskOptions
-	// PollInterval is how often the configuration directory is checked.
-	// Zero uses the default of 10 seconds. Polling is used because mounted
-	// ConfigMaps do not reliably deliver filesystem notifications.
+	// Clusters maps configured cluster names to their Cluster adapters.
+	Clusters map[string]Cluster
+	// DefaultNamespace is used when source.cluster is "default" and source.namespace is omitted.
+	DefaultNamespace string
+	// PollInterval is how often the configuration directory is checked. Zero defaults to 10s.
 	PollInterval time.Duration
+	// SessionOptions configures sync and watch intervals for spawned sessions.
+	SessionOptions
 }
 
 func (o RunOptions) pollInterval() time.Duration {
@@ -23,22 +27,30 @@ func (o RunOptions) pollInterval() time.Duration {
 	return defaultPollInterval
 }
 
+func (o RunOptions) configOptions() ConfigOptions {
+	return ConfigOptions{
+		Clusters:         o.Clusters,
+		DefaultNamespace: o.DefaultNamespace,
+	}
+}
+
 // Run loads tasks from dir and replicates until ctx is cancelled.
-// When the directory changes, tasks are replaced. A reload that fails to parse
+// When the directory changes, tasks are replaced. A reload that fails to parse or validate
 // leaves the previous tasks running.
 func Run(ctx context.Context, dir string, opts RunOptions) error {
-	snapshots, digest, err := readTaskFileSnapshots(dir)
+	snap, err := LoadConfig(dir, opts.configOptions())
 	if err != nil {
 		return err
 	}
-	tasks, err := loadTasksFromSnapshots(snapshots, opts.TaskOptions)
+	sessions, err := buildSessions(snap.Tasks, opts.SessionOptions)
 	if err != nil {
 		return err
 	}
-	logrus.WithField("count", len(tasks)).WithField("digest", digest).Info("tasks loaded")
+	digest := snap.Digest
+	logrus.WithField("count", len(sessions)).WithField("digest", digest).Info("tasks loaded")
 
 	// The deferred shutdown reads these variables after they are reassigned on reload.
-	cancel, done := startTasks(ctx, tasks, opts.TaskOptions)
+	cancel, done := startSessions(ctx, sessions)
 	defer func() {
 		cancel()
 		<-done
@@ -47,7 +59,7 @@ func Run(ctx context.Context, dir string, opts RunOptions) error {
 	ticker := time.NewTicker(opts.pollInterval())
 	defer ticker.Stop()
 
-	var lastDigestErr, lastReloadErr string
+	var lastReloadErr string
 	for {
 		select {
 		case <-ctx.Done():
@@ -55,20 +67,7 @@ func Run(ctx context.Context, dir string, opts RunOptions) error {
 		case <-ticker.C:
 		}
 
-		nextSnapshots, next, err := readTaskFileSnapshots(dir)
-		if err != nil {
-			if msg := err.Error(); msg != lastDigestErr {
-				logrus.WithError(err).Error("failed to digest task definitions")
-				lastDigestErr = msg
-			}
-			continue
-		}
-		lastDigestErr = ""
-		if next == digest {
-			continue
-		}
-
-		tasks, err = loadTasksFromSnapshots(nextSnapshots, opts.TaskOptions)
+		next, changed, err := ReloadConfig(dir, digest, opts.configOptions())
 		if err != nil {
 			if msg := err.Error(); msg != lastReloadErr {
 				logrus.WithError(err).Error("failed to reload task definitions; keeping previous tasks")
@@ -77,35 +76,56 @@ func Run(ctx context.Context, dir string, opts RunOptions) error {
 			continue
 		}
 		lastReloadErr = ""
-		digest = next
-		logrus.WithField("count", len(tasks)).WithField("digest", digest).Info("tasks reloaded")
+		if !changed {
+			continue
+		}
+
+		nextSessions, err := buildSessions(next.Tasks, opts.SessionOptions)
+		if err != nil {
+			if msg := err.Error(); msg != lastReloadErr {
+				logrus.WithError(err).Error("failed to build sessions; keeping previous tasks")
+				lastReloadErr = msg
+			}
+			continue
+		}
+		digest = next.Digest
+		logrus.WithField("count", len(nextSessions)).WithField("digest", digest).Info("tasks reloaded")
 
 		cancel()
 		<-done
 		if ctx.Err() != nil {
 			return nil
 		}
-		cancel, done = startTasks(ctx, tasks, opts.TaskOptions)
+		cancel, done = startSessions(ctx, nextSessions)
 	}
 }
 
-func loadTasksFromSnapshots(snapshots []taskFileSnapshot, opts TaskOptions) (TaskList, error) {
-	tasks, err := buildTasksFromSnapshots(snapshots)
-	if err != nil {
-		return nil, err
+func buildSessions(tasks []*Task, opts SessionOptions) ([]*Session, error) {
+	sessions := make([]*Session, 0, len(tasks))
+	for _, task := range tasks {
+		session, err := NewSession(task, opts)
+		if err != nil {
+			return nil, err
+		}
+		sessions = append(sessions, session)
 	}
-	if err := opts.ValidateTasks(tasks); err != nil {
-		return nil, err
-	}
-	return tasks, nil
+	return sessions, nil
 }
 
-func startTasks(ctx context.Context, tasks TaskList, opts TaskOptions) (context.CancelFunc, <-chan struct{}) {
+func startSessions(ctx context.Context, sessions []*Session) (context.CancelFunc, <-chan struct{}) {
 	taskCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		tasks.NewSessions(opts).Run(taskCtx)
+		var wg sync.WaitGroup
+		for _, session := range sessions {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				session.Run(taskCtx)
+			}()
+		}
+		wg.Wait()
 	}()
 	return cancel, done
 }

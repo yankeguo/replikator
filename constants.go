@@ -20,7 +20,7 @@ const (
 
 	defaultFullSyncInterval   = 10 * time.Minute
 	defaultWatchRetryInterval = 5 * time.Second
-	watchRestartInterval      = time.Second
+	defaultWatchRestartDelay  = time.Second
 	defaultPollInterval       = 10 * time.Second
 	javascriptTimeout         = 2 * time.Second
 )

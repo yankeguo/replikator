@@ -39,20 +39,15 @@ func main() {
 	configureLogging()
 	log.WithField("version", AppVersion).Info("replikator starting")
 
-	flags, err := replikator.ParseFlags()
+	cfg, err := replikator.Bootstrap(os.Args[1:], replikator.BootstrapEnv{})
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			err = nil
 		}
 		return
 	}
-
-	clients, err := flags.CreateKubernetesClients()
-	if err != nil {
-		return
-	}
-	clusterNames := make([]string, 0, len(clients))
-	for name := range clients {
+	clusterNames := make([]string, 0, len(cfg.Clusters))
+	for name := range cfg.Clusters {
 		clusterNames = append(clusterNames, name)
 	}
 	sort.Strings(clusterNames)
@@ -63,10 +58,9 @@ func main() {
 	go watchSignals(ctx, cancel)
 
 	started = true
-	err = replikator.Run(ctx, flags.Conf, replikator.RunOptions{
-		TaskOptions: replikator.TaskOptions{
-			Clusters: clients,
-		},
+	err = replikator.Run(ctx, cfg.ConfDir, replikator.RunOptions{
+		Clusters:         cfg.Clusters,
+		DefaultNamespace: cfg.DefaultNamespace,
 	})
 }
 
