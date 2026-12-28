@@ -2,6 +2,21 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.4.0 - 2026-12-28
+#### Bug Fixes
+- harden watches, reconcile performance, and config loading - (f646ce9) - Y.-K. Guo
+#### Continuous Integration
+- push container images to quay.io - (7c7fe94) - Y.-K. Guo
+#### Features
+- use --kubeconfigs and KUBECONFIGS for multi-cluster config - (814d9ac) - Y.-K. Guo
+- support cross-cluster resource replication - (8f4df49) - Y.-K. Guo
+#### Miscellaneous Chores
+- **(deps)** update all dependencies to latest stable versions - (e397503) - Y.-K. Guo
+#### Refactoring
+- deepen modules around cluster seam, projection, config, and bootstrap - (b71fbd0) - Y.-K. Guo
+
+- - -
+
 ## v0.3.0 - 2024-09-27
 #### Documentation
 - update README.md [skip ci] - (2294543) - GUO YANKE
